@@ -9,7 +9,6 @@ omit =
     */migrations/*
     config/asgi.py
     config/wsgi.py
-    config/settings/base.py
 parallel = False
 
 [report]

@@ -86,6 +86,7 @@ def present(plan: TripPlan, *, map_url: str) -> dict[str, Any]:
             "start_fuel": plan.options.start_fuel,
             "stop_penalty": plan.options.stop_penalty,
             "corridor_miles": plan.options.corridor_miles,
+            "reserve_miles": plan.options.reserve_miles,
         },
         "route": {
             "distance_miles": round(route.distance_miles, 1),
@@ -116,6 +117,8 @@ def present(plan: TripPlan, *, map_url: str) -> dict[str, Any]:
             "start_fuel_gallons": plan.start_fuel_gallons,
             "end_fuel_gallons": plan.end_fuel_gallons,
             "average_price_per_gallon": plan.average_price_paid,
+            "fuel_burned_value": plan.fuel_burned_value,
+            "note": _summary_note(plan),
         },
         "map": {"url": map_url, "geojson": build_geojson(plan)},
         "meta": {
@@ -136,3 +139,17 @@ def _location(location: Any) -> dict[str, Any]:
         "longitude": location.longitude,
         "source": location.source,
     }
+
+
+def _summary_note(plan: TripPlan) -> str:
+    start = f"{plan.start_fuel_gallons.normalize():f} gal"
+    if not plan.stops:
+        return (
+            f"No fuel stop needed: the trip burns {plan.gallons_burned:.1f} gal and the vehicle starts with "
+            f"{start}, so nothing is bought (total_fuel_cost 0). fuel_burned_value prices the fuel used."
+        )
+    return (
+        f"total_fuel_cost is the money spent at the {len(plan.stops)} fuel stop(s) on this trip. "
+        f"The vehicle also starts with {start}; fuel_burned_value prices all "
+        f"{plan.gallons_burned:.1f} gal burned, starting tank included."
+    )

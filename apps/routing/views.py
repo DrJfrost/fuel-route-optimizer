@@ -43,6 +43,7 @@ def _plan_payload(request: HttpRequest, data: Any) -> dict[str, Any]:
         start_fuel=params["start_fuel"],
         stop_penalty=params["stop_penalty"],
         corridor_miles=params["corridor_miles"],
+        reserve_miles=params["reserve_miles"],
     )
     plan = plan_trip(params["start"], params["finish"], options)
     query = urlencode({"start": params["start"], "finish": params["finish"], **_non_default(options)})
@@ -54,7 +55,7 @@ def _non_default(options: PlanOptions) -> dict[str, float]:
     defaults = PlanOptions.from_settings()
     return {
         name: getattr(options, name)
-        for name in ("start_fuel", "stop_penalty", "corridor_miles")
+        for name in ("start_fuel", "stop_penalty", "corridor_miles", "reserve_miles")
         if getattr(options, name) != getattr(defaults, name)
     }
 
@@ -113,7 +114,13 @@ class RouteMapView(View):
     @csp_override(_MAP_CSP)
     def get(self, request: HttpRequest) -> HttpResponse:
         form = {key: request.GET.get(key, "") for key in ("start", "finish")}
-        context: dict[str, Any] = {"form": form, "plan": None, "error": None}
+        # Keep advanced options when the form is resubmitted.
+        context_options = {
+            key: request.GET[key]
+            for key in ("start_fuel", "stop_penalty", "corridor_miles", "reserve_miles")
+            if key in request.GET
+        }
+        context: dict[str, Any] = {"form": form, "options": context_options, "plan": None, "error": None}
         if not (form["start"] or form["finish"]):
             return render(request, self.template_name, context)
         if not all(throttle().allow_request(request, self) for throttle in self.throttle_classes):

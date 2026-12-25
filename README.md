@@ -11,9 +11,9 @@ A Django API that takes a start and finish location in the USA and returns:
 |---|---|
 | **Routing API calls per request** | **1** for a new route, **0** when repeated (cached). Typed addresses add one geocoding call each. |
 | **Latency** | ~0.2–1.4 s on a cold route (almost all of it is the routing API); **~10–20 ms** warm |
-| **Fuel optimisation** | Exact dynamic programme, verified against an LP solver and brute force |
+| **Fuel optimisation** | Dynamic programme, exact on its 1-mile grid; verified against an LP solver and brute force |
 | **Stack** | Python 3.15 · Django 6.1 · DRF 3.18 · PostgreSQL 19 · Redis 8 · uv · Docker Compose |
-| **Tests** | 232 tests (pytest + hypothesis), ~4 s, 99.8 % branch coverage (gate: 95 %) |
+| **Tests** | 243 tests (pytest + hypothesis), ~5 s, 99.6 % branch coverage (gate: 95 %) |
 
 ---
 
@@ -74,9 +74,10 @@ For a successful plan, open the response's **Visualize** tab to see the route an
 | Parameter | Default | Meaning |
 |---|---|---|
 | `start`, `finish` | required | A US location: `"City, ST"`, `"City, State"`, `"lat,lon"` or a street address/ZIP |
-| `start_fuel` | `1.0` | Fuel in the tank at departure, as a fraction of a full tank |
+| `start_fuel` | `1.0` | Fuel in the tank at departure, as a fraction of a full tank (minimum `0.05`, i.e. 25 miles, to reach a first station) |
 | `stop_penalty` | `10` | Dollars a stop must save to be worth making. `0` = absolutely cheapest bill (see [below](#the-optimiser)) |
 | `corridor_miles` | `5` | Maximum distance from the route for a station to be considered |
+| `reserve_miles` | `0` | Safety reserve: the plan never lets the tank drop below this many miles of range |
 
 ```jsonc
 // GET /api/v1/route/?start=New York, NY&finish=Los Angeles, CA   (abridged)
@@ -100,7 +101,9 @@ For a successful plan, open the response's **Visualize** tab to see the route an
   "summary": {
     "total_fuel_cost": 712.62, "currency": "USD", "stops": 6,
     "gallons_purchased": 230.851, "gallons_burned": 280.839,
-    "start_fuel_gallons": 50.0, "end_fuel_gallons": 0.012, "average_price_per_gallon": 3.087
+    "start_fuel_gallons": 50.0, "end_fuel_gallons": 0.012, "average_price_per_gallon": 3.087,
+    "fuel_burned_value": 866.93,
+    "note": "total_fuel_cost is the money spent at the 6 fuel stop(s) on this trip. The vehicle also starts with 50 gal; fuel_burned_value prices all 280.8 gal burned, starting tank included."
   },
   "map": {
     "url": "http://localhost:8000/api/v1/route/map/?start=New+York%2C+NY&finish=Los+Angeles%2C+CA",
@@ -168,18 +171,26 @@ fuel cost  +  stop_penalty × number_of_stops        (stop_penalty defaults to $
 - **Safety:** distances are rounded *up* and the starting fuel *down*. The chosen stops are then replayed with real distances, so the plan can never run dry or overfill the tank because of rounding.
 - **Cost:** O(stations × tank) with numpy, about 5 ms for 400 candidate stations.
 
-The purchase constraints form an interval (totally unimodular) matrix, so whole-unit purchases lose nothing.
+On grid-aligned inputs (whole-mile positions and detours) the purchase constraints form an interval, totally unimodular, matrix, so whole-unit purchases lose nothing and the plan is exactly optimal. Real inputs are rounded conservatively to that 1-mile grid. Against a 0.1-mile grid, NYC → LA differs by 3 cents ($712.62 vs $712.59).
 
 | NYC → LA | stops | fuel cost |
 |---|---|---|
 | `stop_penalty=0` (pure optimum) | 8 | $708.00 |
 | **`stop_penalty=10` (default)** | **6** | **$712.62** |
 
-So $4.62 more buys 2 fewer stops. Before detours were priced in, the pure optimum made 15 stops, because tiny off-route top-ups looked free. The test suite checks the optimiser against `scipy.optimize.linprog` on 300 random instances (penalty 0) and against brute force over every stop subset (penalty > 0). It also asserts the physical invariants: the tank never runs dry and is never overfilled.
+So $4.62 more buys 2 fewer stops. Before detours were priced in, the pure optimum made 15 stops, because tiny off-route top-ups looked free. The test suite checks the optimiser three ways, all on whole-mile inputs:
+- against `scipy.optimize.linprog` on 300 random instances (penalty 0);
+- against brute force over every stop subset (penalty > 0);
+- against brute force with detours, an LP per subset that charges each stop's round trip.
+
+On random fractional inputs it also asserts the physical invariants: the tank never runs dry and is never overfilled.
 
 ### Assumptions (all configurable)
 
-- **The truck starts with a full tank.** `start_fuel` changes this. Total cost means *money spent at the pump on this trip*; `gallons_burned` reports total consumption. A trip under 500 miles therefore costs $0 by default.
+- **The truck starts with a full tank.** `start_fuel` changes this. `total_fuel_cost` is the *money spent at the pump on this trip*, so a trip under 500 miles costs $0. Because that can surprise a reader, every response also includes:
+  - `fuel_burned_value`: all fuel burned, starting tank included, priced at the average paid, or at the median corridor price when there is no stop;
+  - `note`: a one-line explanation of the totals.
+- **No safety reserve by default:** plans may reach a station nearly empty. `reserve_miles` keeps a margin, and the detour charge is a straight line from the route to the town centre.
 - **Duplicate station rows:** 597 stations appear several times with different prices. Each station keeps its **lowest** posted price, and `price_samples` records how many rows were seen.
 - **Locations are city-level.** All but 8 addresses look like `"I-44, EXIT 283"`, so each station is placed at its town's coordinates (100 % of 6,738 stations matched). Stations within `corridor_miles` of the route are candidates, and the distance to the town is charged as a round-trip detour. That is conservative, because most truck stops sit right at the interstate exit.
 - **Fuel stops are US-only.** Canadian stations (620 rows) are loaded but not offered, since a cheap Windsor, ON stop on a Detroit trip would mean a border crossing. `ALLOW_CANADIAN_STATIONS=1` enables them.
@@ -253,4 +264,4 @@ Every setting is an environment variable; see `.env.example`. The most relevant:
 - **Gazetteer:** © [GeoNames](https://www.geonames.org/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 - **Routing:** [OSRM](https://project-osrm.org/) on © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors (ODbL).
 - **Map tiles:** © OpenStreetMap contributors.
-- **Geocoding fallback:** [Nominatim](https://nominatim.org/), used within its [usage policy](https://operations.osmfoundation.org/policies/nominatim/): one request per second, identified User-Agent, cached results.
+- **Geocoding fallback:** [Nominatim](https://nominatim.org/), following its [usage policy](https://operations.osmfoundation.org/policies/nominatim/): identified User-Agent, cached results, and at most one request per second *per worker process*. With several workers, a shared Redis-based limiter would be needed.

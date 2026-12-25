@@ -171,3 +171,29 @@ def test_station_lookup_survives_a_reload_with_new_primary_keys(world, osrm_ok):
     after = plan_trip("Westville, KS", "Eastburg, IL", DEFAULTS).stops[0].station
     assert after.opis_id == before.opis_id
     assert after.pk != before.pk
+
+
+def test_short_trip_with_no_station_nearby_has_no_burned_value(world, upstream):
+    make_place("Far West", "KS", 38.0, -101.9)
+    make_place("Farther West", "KS", 38.0, -101.6)
+    upstream.on("osrm.test", osrm_payload([(38.0, -101.9), (38.0, -101.6)]))
+    plan = plan_trip("Far West, KS", "Farther West, KS", DEFAULTS)
+    assert plan.candidate_stations == 0
+    assert plan.fuel_burned_value is None
+
+
+@pytest.mark.parametrize(
+    ("options", "hint"),
+    [
+        (PlanOptions(start_fuel=0.1), "Start with more fuel"),
+        (PlanOptions(start_fuel=1.0, corridor_miles=0.1), "a wider corridor_miles may help"),
+        (PlanOptions(start_fuel=1.0, corridor_miles=25.0), "no station along this stretch of the route"),
+    ],
+)
+def test_infeasible_hints_match_the_cause(world, upstream, options, hint):
+    FuelStation.objects.exclude(city__in=["Ellis"]).delete()  # leaves a > 500-mile gap
+    invalidate_station_index()
+    upstream.on("osrm.test", osrm_payload(ROUTE_POINTS, road_factor=1.05))
+    with pytest.raises(NoFeasiblePlan) as excinfo:
+        plan_trip("Westville, KS", "Eastburg, IL", options)
+    assert hint in excinfo.value.details["hint"]

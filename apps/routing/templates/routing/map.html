@@ -44,6 +44,7 @@
     <input id="start" name="start" value="{{ form.start }}" placeholder="New York, NY" required>
     <label for="finish">Finish (USA)</label>
     <input id="finish" name="finish" value="{{ form.finish }}" placeholder="Los Angeles, CA" required>
+    {% for name, value in options.items %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
     <button type="submit">Plan route</button>
   </form>
 

@@ -33,7 +33,9 @@ def test_get_returns_full_plan(api, world, osrm_ok):
         "source": "gazetteer",
     }
     assert body["vehicle"] == {"range_miles": 500.0, "mpg": 10.0, "tank_gallons": 50.0}
-    assert body["options"] == {"start_fuel": 1.0, "stop_penalty": 10.0, "corridor_miles": 5.0}
+    assert body["options"] == {"start_fuel": 1.0, "stop_penalty": 10.0, "corridor_miles": 5.0, "reserve_miles": 0.0}
+    assert body["summary"]["fuel_burned_value"] > body["summary"]["total_fuel_cost"]  # starting tank included
+    assert "starting tank included" in body["summary"]["note"]
     (stop,) = body["fuel_stops"]
     assert stop["station"]["city"] == "Rolla"
     assert stop["price_per_gallon"] == 2.79
@@ -218,3 +220,39 @@ def test_map_page_is_rate_limited_too(client, world, osrm_ok, monkeypatch):
     blocked = client.get(MAP, TRIP)
     assert blocked.status_code == 429
     assert "Too many requests" in blocked.content.decode()
+
+
+def test_reserve_keeps_a_safety_margin(api, world, osrm_ok):
+    body = api.get(URL, {**TRIP, "reserve_miles": 30}).json()
+    assert body["options"]["reserve_miles"] == 30.0
+    for stop in body["fuel_stops"]:
+        assert stop["fuel_on_arrival_gallons"] >= 3.0 - 1e-9
+    assert body["summary"]["end_fuel_gallons"] >= 3.0 - 1e-9
+
+
+def test_reserve_must_be_less_than_start_fuel(api, db):
+    response = api.get(URL, {**TRIP, "start_fuel": 0.1, "reserve_miles": 60})
+    assert response.status_code == 400
+    assert "reserve_miles" in response.json()["error"]["details"]
+
+
+def test_no_stop_trip_explains_zero_cost(api, world, upstream):
+    from tests.conftest import ROUTE_POINTS, make_place, osrm_payload
+
+    make_place("Midway", "KS", 38.0, -97.75)
+    upstream.on("osrm.test", osrm_payload(ROUTE_POINTS[:10]))
+    summary = api.get(URL, {"start": "Westville, KS", "finish": "Midway, KS"}).json()["summary"]
+    assert summary["total_fuel_cost"] == 0
+    assert summary["fuel_burned_value"] > 0  # priced at the median corridor price
+    assert summary["note"].startswith("No fuel stop needed")
+
+
+def test_map_form_keeps_advanced_options(client, world, osrm_ok):
+    html = client.get(MAP, {**TRIP, "stop_penalty": "0"}).content.decode()
+    assert '<input type="hidden" name="stop_penalty" value="0">' in html
+
+
+def test_openapi_documents_money_as_numbers(client):
+    schema = client.get("/api/schema/", HTTP_ACCEPT="application/json").json()
+    cost = schema["components"]["schemas"]["Summary"]["properties"]["total_fuel_cost"]
+    assert cost["type"] == "number"

@@ -177,6 +177,16 @@ def test_empty_start_requires_a_station_at_the_origin():
     assert [(p.mile_marker, p.gallons) for p in plan.purchases] == [(0, 40.0)]
 
 
+def test_far_off_route_station_does_not_hide_an_on_route_one_in_the_same_mile():
+    # Regression (adversarial review): A is 1 cent cheaper but 4.9 miles off the route.
+    markers, prices, detours = [100.2, 100.4], [3.00, 3.01], [4.9, 0.0]
+    plan = plan_fuel_stops(markers, prices, 550, detour_miles=detours)
+    assert [p.candidate for p in plan.purchases] == [1]
+    # With only 3 miles of fuel left on arrival, A is unreachable but B still works.
+    plan = plan_fuel_stops(markers, prices, 550, detour_miles=detours, start_fuel_miles=103.2)
+    assert [p.candidate for p in plan.purchases][:1] == [1]
+
+
 def test_cheapest_station_in_the_same_mile_wins():
     plan = plan_fuel_stops([300.2, 299.9, 300.1], [3.2, 3.1, 3.0], 600)
     assert [p.candidate for p in plan.purchases] == [2]
@@ -309,3 +319,52 @@ def test_plans_never_run_dry_or_overfill(total, stations, penalty, start_fractio
     )
     assert all(p.gallons > 0 for p in plan.purchases)
     assert [p.mile_marker for p in plan.purchases] == sorted(p.mile_marker for p in plan.purchases)
+
+
+def lp_with_detours(positions, prices, detours, total, tank, start_fuel, mpg, subset):
+    """Cheapest purchases when stopping at exactly ``subset`` (each stop costs its 2d detour)."""
+    stops = sorted(subset, key=lambda i: positions[i])
+    m = len(stops)
+    if m == 0:
+        return 0.0 if start_fuel >= total else None
+    a_ub, b_ub = [], []
+    for j, i in enumerate(stops):
+        burned_before = positions[i] + sum(2 * detours[k] for k in stops[:j]) + detours[i]
+        arrive = np.zeros(m)
+        arrive[:j] = -1  # fuel on reaching station i >= 0
+        a_ub.append(arrive)
+        b_ub.append(start_fuel - burned_before)
+        depart = np.zeros(m)
+        depart[: j + 1] = 1  # fuel after buying at station i <= tank
+        a_ub.append(depart)
+        b_ub.append(tank - start_fuel + burned_before)
+    a_ub.append(-np.ones(m))
+    b_ub.append(start_fuel - total - sum(2 * detours[k] for k in stops))
+    cost = np.array([prices[i] for i in stops]) / mpg
+    result = linprog(cost, A_ub=np.array(a_ub), b_ub=np.array(b_ub), bounds=[(0, None)] * m, method="highs")
+    return float(result.fun) if result.success else None
+
+
+@settings(max_examples=80, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instances(max_stations=6), st.sampled_from([0.0, 2.0, 10.0]), st.data())
+def test_detour_aware_plan_matches_brute_force(instance, penalty, data):
+    positions, prices, total, tank, start_fuel = instance
+    detours = data.draw(st.lists(st.integers(0, 5), min_size=len(positions), max_size=len(positions)))
+    best = None
+    for size in range(len(positions) + 1):
+        for subset in combinations(range(len(positions)), size):
+            cost = lp_with_detours(positions, prices, detours, total, tank, start_fuel, 10, subset)
+            if cost is not None:
+                best = cost + penalty * size if best is None else min(best, cost + penalty * size)
+    kwargs = {
+        "tank_range_miles": tank,
+        "start_fuel_miles": start_fuel,
+        "stop_penalty": penalty,
+        "detour_miles": detours,
+    }
+    if best is None:
+        with pytest.raises(InfeasiblePlanError):
+            plan_fuel_stops(positions, prices, total, **kwargs)
+        return
+    plan = plan_fuel_stops(positions, prices, total, **kwargs)
+    assert plan.objective == pytest.approx(best, abs=1e-6)

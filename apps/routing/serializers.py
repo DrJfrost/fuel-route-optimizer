@@ -13,10 +13,20 @@ class RoutePlanRequestSerializer(serializers.Serializer):
     finish = serializers.CharField(max_length=200, help_text="Finish location in the USA (same formats).")
     start_fuel = serializers.FloatField(
         required=False,
-        min_value=0.0,
+        min_value=0.05,
         max_value=1.0,
         default=1.0,
-        help_text="Fuel in the tank at departure as a fraction of a full tank (default 1 = full).",
+        help_text=(
+            "Fuel in the tank at departure as a fraction of a full tank (default 1 = full; minimum "
+            "0.05 = 25 miles, enough to reach a station near the start)."
+        ),
+    )
+    reserve_miles = serializers.FloatField(
+        required=False,
+        min_value=0.0,
+        max_value=100.0,
+        default=0.0,
+        help_text="Safety reserve: the plan never lets the tank drop below this many miles of range.",
     )
     stop_penalty = serializers.FloatField(
         required=False,
@@ -39,6 +49,8 @@ class RoutePlanRequestSerializer(serializers.Serializer):
     )
 
     def validate(self, attrs: dict) -> dict:
+        if attrs.get("reserve_miles", 0.0) >= attrs.get("start_fuel", 1.0) * settings.VEHICLE_RANGE_MILES:
+            raise serializers.ValidationError({"reserve_miles": "Must be less than the fuel in the tank at departure."})
         attrs["stop_penalty"] = (
             settings.DEFAULT_STOP_PENALTY_USD if attrs.get("stop_penalty") is None else attrs["stop_penalty"]
         )
@@ -92,10 +104,19 @@ class SummarySerializer(serializers.Serializer):
     currency = serializers.CharField()
     stops = serializers.IntegerField()
     gallons_purchased = serializers.DecimalField(max_digits=10, decimal_places=3)
-    gallons_burned = serializers.DecimalField(max_digits=10, decimal_places=3, help_text="Trip distance / mpg.")
+    gallons_burned = serializers.DecimalField(
+        max_digits=10, decimal_places=3, help_text="(Route distance + detours to stations) / mpg."
+    )
     start_fuel_gallons = serializers.DecimalField(max_digits=8, decimal_places=3)
     end_fuel_gallons = serializers.DecimalField(max_digits=8, decimal_places=3)
     average_price_per_gallon = serializers.DecimalField(max_digits=8, decimal_places=3, allow_null=True)
+    fuel_burned_value = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        allow_null=True,
+        help_text="Value of all fuel burned on the trip, starting tank included (at the average price paid).",
+    )
+    note = serializers.CharField(help_text="Plain-language explanation of what the totals mean.")
 
 
 class VehicleSerializer(serializers.Serializer):
@@ -108,6 +129,7 @@ class OptionsSerializer(serializers.Serializer):
     start_fuel = serializers.FloatField()
     stop_penalty = serializers.FloatField()
     corridor_miles = serializers.FloatField()
+    reserve_miles = serializers.FloatField()
 
 
 class ExternalCallsSerializer(serializers.Serializer):

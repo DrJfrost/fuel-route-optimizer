@@ -152,17 +152,21 @@ def plan_fuel_stops(  # noqa: PLR0915 - one cohesive DP; splitting it hurts read
     fuel0 = int(np.floor(start_fuel / resolution_miles + _EPS))  # round down: never overstate fuel
     dest = int(np.ceil(total_miles / resolution_miles - _EPS))  # round up: never understate distance
 
-    # Snap stations up to the grid; keep the cheapest station per grid cell (then the closest to
-    # the route) and drop anything at/after the destination (fuel bought there is never useful).
+    # Snap stations up to the grid and drop anything at/after the destination (fuel bought there
+    # is never useful). Stations that are identical on the grid (same cell, same detour) are
+    # interchangeable, so only the cheapest of each is kept.
     clipped = np.clip(markers, 0.0, total_miles)
-    units = np.ceil(clipped / resolution_miles - _EPS).astype(np.int64)
-    order = np.lexsort((np.arange(units.size), detours, prices, units))
-    units, cand = units[order], order
-    first_in_cell = np.concatenate(([True], units[1:] != units[:-1])) if units.size else np.empty(0, bool)
-    keep = first_in_cell & (units < dest)
-    cand, x = cand[keep], units[keep]
+    all_units = np.ceil(clipped / resolution_miles - _EPS).astype(np.int64)
+    all_detours = np.ceil(detours / resolution_miles - _EPS).astype(np.int64)
+    order = np.lexsort((np.arange(all_units.size), prices, all_detours, all_units))
+    units, det = all_units[order], all_detours[order]
+    first = np.ones(units.size, dtype=bool)
+    first[1:] = (units[1:] != units[:-1]) | (det[1:] != det[:-1])
+    keep = first & (units < dest)
+    cand, x, detour_units = order[keep], units[keep], det[keep]
+    by_real_mile = np.lexsort((cand, clipped[cand], x))  # visit order = real order within a cell
+    cand, x, detour_units = cand[by_real_mile], x[by_real_mile], detour_units[by_real_mile]
     cost_per_unit = prices[cand] * (resolution_miles / mpg)
-    detour_units = np.ceil(detours[cand] / resolution_miles - _EPS).astype(np.int64)
     # A station rounded up to grid cell x sits ``ahead`` miles before it; filling to grid level L
     # means holding L + ahead at the real station, so cap L to keep that within the tank.
     ahead = x * resolution_miles - clipped[cand]

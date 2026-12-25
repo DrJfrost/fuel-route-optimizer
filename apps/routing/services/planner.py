@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 
+import numpy as np
 from django.conf import settings
 from rest_framework import status
 
@@ -37,6 +38,7 @@ class PlanOptions:
     start_fuel: float = 1.0  # fraction of a full tank at departure
     stop_penalty: float = 10.0  # USD a stop must save to be worth making
     corridor_miles: float = 5.0  # max distance from the route to consider a station
+    reserve_miles: float = 0.0  # never plan to drop below this much range
 
     @classmethod
     def from_settings(cls, **overrides: float | None) -> PlanOptions:
@@ -44,6 +46,7 @@ class PlanOptions:
             "start_fuel": 1.0,
             "stop_penalty": settings.DEFAULT_STOP_PENALTY_USD,
             "corridor_miles": settings.DEFAULT_CORRIDOR_MILES,
+            "reserve_miles": 0.0,
         }
         values.update({k: v for k, v in overrides.items() if v is not None})
         return cls(**values)
@@ -76,6 +79,7 @@ class TripPlan:
     gallons_burned: Decimal
     start_fuel_gallons: Decimal
     end_fuel_gallons: Decimal
+    fuel_burned_value: Decimal | None
     candidate_stations: int
     external_calls: dict[str, int]
     elapsed_ms: float
@@ -107,6 +111,7 @@ def plan_trip(start_query: str, finish_query: str, options: PlanOptions) -> Trip
             msg = "Fuel station data has not been loaded (run `manage.py load_fuel_stations`)."
             raise StationDataMissing(msg)
         corridor, plan, stations = _optimise(route, index, options, range_miles, mpg)
+        reserve = options.reserve_miles
         if stations is not None:
             break
         invalidate_station_index()  # data was re-imported mid-request: rebuild and retry once
@@ -127,10 +132,25 @@ def plan_trip(start_query: str, finish_query: str, options: PlanOptions) -> Trip
                 price_per_gallon=station.retail_price,
                 gallons=gallons,
                 cost=(gallons * station.retail_price).quantize(CENT, ROUND_HALF_UP),
-                fuel_on_arrival_gallons=_gallons(purchase.fuel_on_arrival_miles / mpg),
-                fuel_on_departure_gallons=_gallons(purchase.fuel_on_departure_miles / mpg),
+                fuel_on_arrival_gallons=_gallons((purchase.fuel_on_arrival_miles + reserve) / mpg),
+                fuel_on_departure_gallons=_gallons((purchase.fuel_on_departure_miles + reserve) / mpg),
             )
         )
+
+    total_cost = sum((stop.cost for stop in stops), Decimal("0.00"))
+    gallons_purchased = sum((stop.gallons for stop in stops), Decimal("0.000"))
+    gallons_burned = _gallons(plan.gallons_burned)
+    # What all the fuel burned on the trip is worth (the starting tank included), priced at the
+    # average paid on this trip, or at the median price along the route if no stop was needed.
+    if gallons_purchased:
+        reference_price = total_cost / gallons_purchased
+    elif len(corridor):
+        reference_price = Decimal(repr(float(np.median(index.price[corridor.station_rows]))))
+    else:
+        reference_price = None
+    fuel_burned_value = (
+        (gallons_burned * reference_price).quantize(CENT, ROUND_HALF_UP) if reference_price is not None else None
+    )
 
     return TripPlan(
         start=start,
@@ -140,11 +160,12 @@ def plan_trip(start_query: str, finish_query: str, options: PlanOptions) -> Trip
         options=options,
         range_miles=range_miles,
         mpg=mpg,
-        total_cost=sum((stop.cost for stop in stops), Decimal("0.00")),
-        gallons_purchased=sum((stop.gallons for stop in stops), Decimal("0.000")),
-        gallons_burned=_gallons(plan.gallons_burned),
-        start_fuel_gallons=_gallons(plan.start_fuel_miles / mpg),
-        end_fuel_gallons=_gallons(max(plan.end_fuel_miles, 0.0) / mpg),
+        total_cost=total_cost,
+        gallons_purchased=gallons_purchased,
+        gallons_burned=gallons_burned,
+        start_fuel_gallons=_gallons((plan.start_fuel_miles + reserve) / mpg),
+        end_fuel_gallons=_gallons((max(plan.end_fuel_miles, 0.0) + reserve) / mpg),
+        fuel_burned_value=fuel_burned_value,
         candidate_stations=len(corridor),
         external_calls={
             "routing": calls.count("routing"),
@@ -170,19 +191,26 @@ def _optimise(route: RouteGeometry, index: StationIndex, options: PlanOptions, r
             corridor.mile_markers,
             index.price[corridor.station_rows],
             route.distance_miles,
-            tank_range_miles=range_miles,
+            # A reserve is simply fuel the plan may never touch.
+            tank_range_miles=range_miles - options.reserve_miles,
             mpg=mpg,
-            start_fuel_miles=options.start_fuel * range_miles,
+            start_fuel_miles=max(0.0, options.start_fuel * range_miles - options.reserve_miles),
             stop_penalty=options.stop_penalty,
             detour_miles=corridor.offsets_miles,
         )
     except InfeasiblePlanError as exc:
+        if exc.gap_start_mile == 0 and options.start_fuel < 1:
+            hint = "Start with more fuel (start_fuel) or widen corridor_miles."
+        elif options.corridor_miles < 25:
+            hint = "The fuel price data has no station along this stretch; a wider corridor_miles may help."
+        else:
+            hint = "The fuel price data has no station along this stretch of the route."
         details = {
             "gap_start_mile": round(exc.gap_start_mile, 1),
             "gap_end_mile": round(exc.gap_end_mile, 1),
             "range_miles": range_miles,
             "corridor_miles": options.corridor_miles,
-            "hint": "Try a wider corridor_miles or a higher start_fuel.",
+            "hint": hint,
         }
         raise NoFeasiblePlan(str(exc), details=details) from exc
 
