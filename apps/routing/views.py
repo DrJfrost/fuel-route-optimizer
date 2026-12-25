@@ -12,6 +12,7 @@ from django.views.decorators.csp import csp_override
 from drf_spectacular.utils import OpenApiExample, OpenApiResponse, extend_schema
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.settings import api_settings
 from rest_framework.views import APIView
 
 from apps.common.exceptions import ServiceError
@@ -106,6 +107,8 @@ class RouteMapView(View):
     """
 
     template_name = "routing/map.html"
+    # Same per-IP limit as the JSON API: this page runs the full planner too.
+    throttle_classes = api_settings.DEFAULT_THROTTLE_CLASSES
 
     @csp_override(_MAP_CSP)
     def get(self, request: HttpRequest) -> HttpResponse:
@@ -113,6 +116,9 @@ class RouteMapView(View):
         context: dict[str, Any] = {"form": form, "plan": None, "error": None}
         if not (form["start"] or form["finish"]):
             return render(request, self.template_name, context)
+        if not all(throttle().allow_request(request, self) for throttle in self.throttle_classes):
+            context["error"] = {"message": "Too many requests; please wait a minute and try again.", "details": {}}
+            return render(request, self.template_name, context, status=429)
 
         serializer = RoutePlanRequestSerializer(data=request.GET)
         if not serializer.is_valid():

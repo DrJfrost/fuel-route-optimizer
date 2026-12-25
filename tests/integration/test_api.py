@@ -196,3 +196,25 @@ def test_large_responses_are_gzip_compressed(client, world, osrm_ok):
     response = client.get(URL, TRIP, HTTP_ACCEPT_ENCODING="gzip")
     assert response.status_code == 200
     assert response.headers["Content-Encoding"] == "gzip"
+
+
+def test_spoofed_forwarded_for_does_not_bypass_rate_limit(api, world, osrm_ok, monkeypatch):
+    class TwoPerMinute(AnonRateThrottle):
+        rate = "2/min"
+
+    monkeypatch.setattr(RoutePlanView, "throttle_classes", [TwoPerMinute])
+    statuses = [api.get(URL, TRIP, HTTP_X_FORWARDED_FOR=f"10.0.0.{i}").status_code for i in range(3)]
+    assert statuses == [200, 200, 429]
+
+
+def test_map_page_is_rate_limited_too(client, world, osrm_ok, monkeypatch):
+    from apps.routing.views import RouteMapView
+
+    class OnePerMinute(AnonRateThrottle):
+        rate = "1/min"
+
+    monkeypatch.setattr(RouteMapView, "throttle_classes", [OnePerMinute])
+    assert client.get(MAP, TRIP).status_code == 200
+    blocked = client.get(MAP, TRIP)
+    assert blocked.status_code == 429
+    assert "Too many requests" in blocked.content.decode()

@@ -122,6 +122,12 @@ SECURE_REFERRER_POLICY = "same-origin"
 X_FRAME_OPTIONS = "DENY"
 SESSION_COOKIE_HTTPONLY = True
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https") if env_bool("DJANGO_BEHIND_TLS_PROXY") else None
+# Production behind HTTPS: DJANGO_HTTPS=1 turns on redirects, secure cookies and HSTS.
+if env_bool("DJANGO_HTTPS"):
+    SECURE_SSL_REDIRECT = True
+    SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = env_int("SECURE_HSTS_SECONDS", 60 * 60 * 24 * 30)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
 # The JSON API needs no CSP; the HTML map page enforces a strict nonce-based policy via
 # @csp_override (apps/routing/views.py). The middleware emits it only where configured.
 SECURE_CSP: dict[str, list[str]] = {}
@@ -136,6 +142,9 @@ REST_FRAMEWORK = {
     "UNAUTHENTICATED_USER": None,
     "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.AnonRateThrottle"],
     "DEFAULT_THROTTLE_RATES": {"anon": env_str("API_THROTTLE_RATE", "120/min")},
+    # Throttle on the real client address. With 0, X-Forwarded-For (client-controlled) is
+    # ignored; set to the number of trusted reverse proxies when deployed behind them.
+    "NUM_PROXIES": env_int("NUM_PROXIES", 0),
     "EXCEPTION_HANDLER": "apps.common.exceptions.api_exception_handler",
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
@@ -156,6 +165,8 @@ VEHICLE_RANGE_MILES = env_float("VEHICLE_RANGE_MILES", 500.0)
 VEHICLE_MPG = env_float("VEHICLE_MPG", 10.0)
 DEFAULT_STOP_PENALTY_USD = env_float("DEFAULT_STOP_PENALTY_USD", 10.0)
 DEFAULT_CORRIDOR_MILES = env_float("DEFAULT_CORRIDOR_MILES", 5.0)
+# Start and finish are in the USA, so fuel stops are too unless explicitly allowed.
+ALLOW_CANADIAN_STATIONS = env_bool("ALLOW_CANADIAN_STATIONS", default=False)
 ROUTE_SIMPLIFY_TOLERANCE_M = env_float("ROUTE_SIMPLIFY_TOLERANCE_M", 50.0)
 
 # Public OSRM servers (no API key). The second is only tried if the first fails.

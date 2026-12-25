@@ -129,3 +129,19 @@ def test_openapi_operations_are_tagged(client):
     paths = client.get("/api/schema/", HTTP_ACCEPT="application/json").json()["paths"]
     assert paths["/api/v1/route/"]["get"]["tags"] == ["Route planning"]
     assert paths["/api/health/"]["get"]["tags"] == ["Operations"]
+
+
+def test_https_flag_enables_transport_security(monkeypatch):
+    import importlib
+
+    from config.settings import base
+
+    monkeypatch.setenv("DJANGO_HTTPS", "1")
+    try:
+        reloaded = importlib.reload(base)
+        assert reloaded.SECURE_SSL_REDIRECT is True
+        assert reloaded.SESSION_COOKIE_SECURE is reloaded.CSRF_COOKIE_SECURE is True
+        assert reloaded.SECURE_HSTS_SECONDS > 0
+    finally:
+        monkeypatch.delenv("DJANGO_HTTPS")
+        importlib.reload(base)

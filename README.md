@@ -5,7 +5,7 @@ A Django API that takes a start and finish location in the USA and returns:
 - the cheapest places to refuel along it (500-mile range, 10 mpg, prices from the provided OPIS truck-stop file),
 - the total fuel cost.
 
-![New York to Los Angeles: 6 fuel stops, $705.07](docs/map-new-york-los-angeles.png)
+![New York to Los Angeles: 6 fuel stops, $712.62](docs/map-new-york-los-angeles.png)
 
 | | |
 |---|---|
@@ -13,7 +13,7 @@ A Django API that takes a start and finish location in the USA and returns:
 | **Latency** | ~0.2–1.4 s on a cold route (almost all of it is the routing API); **~10–20 ms** warm |
 | **Fuel optimisation** | Exact dynamic programme, verified against an LP solver and brute force |
 | **Stack** | Python 3.15 · Django 6.1 · DRF 3.18 · PostgreSQL 19 · Redis 8 · uv · Docker Compose |
-| **Tests** | 213 tests (pytest + hypothesis), ~4 s, 99.8 % branch coverage (gate: 95 %) |
+| **Tests** | 232 tests (pytest + hypothesis), ~4 s, 99.8 % branch coverage (gate: 95 %) |
 
 ---
 
@@ -89,25 +89,25 @@ For a successful plan, open the response's **Visualize** tab to see the route an
   "fuel_stops": [
     {
       "sequence": 1,
-      "station": {"id": 6237, "opis_id": 72445, "name": "SHEETZ #639", "address": "I-80 Exit 223",
-                  "city": "Youngstown", "state": "OH", "latitude": 41.09978, "longitude": -80.64952},
-      "mile_marker": 390.1, "offset_miles": 3.7,
-      "price_per_gallon": 3.059, "gallons": 35.3, "cost": 107.98,
-      "fuel_on_arrival_gallons": 11.0, "fuel_on_departure_gallons": 46.3
+      "station": {"id": 6487, "opis_id": 72782, "name": "SHEETZ #791", "address": "I-76, Exit 57",
+                  "city": "North Jackson", "state": "OH", "latitude": 41.10006, "longitude": -80.85731},
+      "mile_marker": 399.4, "offset_miles": 1.3,
+      "price_per_gallon": 3.06566666, "gallons": 35.83, "cost": 109.84,
+      "fuel_on_arrival_gallons": 9.933, "fuel_on_departure_gallons": 45.764
     }
     // … 5 more stops
   ],
   "summary": {
-    "total_fuel_cost": 705.07, "currency": "USD", "stops": 6,
-    "gallons_purchased": 229.4, "gallons_burned": 279.39,
-    "start_fuel_gallons": 50.0, "end_fuel_gallons": 0.0, "average_price_per_gallon": 3.074
+    "total_fuel_cost": 712.62, "currency": "USD", "stops": 6,
+    "gallons_purchased": 230.851, "gallons_burned": 280.839,
+    "start_fuel_gallons": 50.0, "end_fuel_gallons": 0.012, "average_price_per_gallon": 3.087
   },
   "map": {
     "url": "http://localhost:8000/api/v1/route/map/?start=New+York%2C+NY&finish=Los+Angeles%2C+CA",
     "geojson": {"type": "FeatureCollection", "features": ["route LineString", "start", "finish", "6 fuel-stop Points"]}
   },
   "meta": {
-    "elapsed_ms": 1420.4, "route_cached": false, "routing_provider": "https://router.project-osrm.org",
+    "elapsed_ms": 1335.1, "route_cached": false, "routing_provider": "https://router.project-osrm.org",
     "candidate_stations": 363, "external_api_calls": {"routing": 1, "geocoding": 0, "total": 1}
   }
 }
@@ -123,10 +123,10 @@ Errors always use one envelope, `{"error": {"code", "message", "details"}}`:
 | Status | `code` | When |
 |---|---|---|
 | 400 | `invalid_request` | Missing or out-of-range parameters |
-| 422 | `location_not_found` / `location_outside_usa` | Unknown place, Canadian city, or coordinates outside the USA |
+| 422 | `location_not_found` / `location_outside_usa` | Unknown place, a Canadian city, or coordinates outside the USA (Mexico, Canada, open sea) |
 | 422 | `no_route` | No road connection (for example Honolulu → Los Angeles) |
 | 422 | `no_feasible_fuel_plan` | The data has a gap longer than the range. `details` gives the mile range of the gap. |
-| 429 | `throttled` | More than 120 requests/min from one IP; this protects the free upstream APIs |
+| 429 | `throttled` | More than 120 requests/min from one IP (API and map page); this protects the free upstream APIs |
 | 503 | `upstream_unavailable` / `station_data_not_loaded` | The routing service is down (after failover), or the data hasn't been loaded |
 
 ---
@@ -155,7 +155,7 @@ Errors always use one envelope, `{"error": {"code", "message", "details"}}`:
 
 ### The optimiser
 
-The purely cheapest plan, the classic "gas station problem", is a linear programme. In practice it produces silly plans. On NYC → LA it makes **15 stops**, several of them 1–2 gallon top-ups that save a few cents each. The API therefore minimises:
+The purely cheapest plan, the classic "gas station problem", is a linear programme. In practice it produces silly plans, with strings of 1–2 gallon top-ups that each save a few cents. The API therefore minimises:
 
 ```
 fuel cost  +  stop_penalty × number_of_stops        (stop_penalty defaults to $10)
@@ -164,23 +164,29 @@ fuel cost  +  stop_penalty × number_of_stops        (stop_penalty defaults to $
 `core/optimizer.py` solves this exactly with a dynamic programme over (station, fuel level), where fuel is counted in 1-mile units (0.1 gal):
 - **Buying:** because the price is linear, the best fill level after a purchase is a running minimum, `after[f'] = min(arr[f'], penalty + f'·c + min_{f<f'}(arr[f] − f·c))`.
 - **Driving:** the fuel table shifts by the length of each leg.
+- **Detours:** a station `d` miles off the route is only usable if you arrive with `d` miles of fuel, and the `2d` round trip is bought and paid for like any other fuel.
+- **Safety:** distances are rounded *up* and the starting fuel *down*. The chosen stops are then replayed with real distances, so the plan can never run dry or overfill the tank because of rounding.
 - **Cost:** O(stations × tank) with numpy, about 5 ms for 400 candidate stations.
 
 The purchase constraints form an interval (totally unimodular) matrix, so whole-unit purchases lose nothing.
 
 | NYC → LA | stops | fuel cost |
 |---|---|---|
-| `stop_penalty=0` (pure LP optimum) | 15 | $699.86 |
-| **`stop_penalty=10` (default)** | **6** | **$705.07** |
+| `stop_penalty=0` (pure optimum) | 8 | $708.00 |
+| **`stop_penalty=10` (default)** | **6** | **$712.62** |
 
-So $5 more buys 9 fewer stops. The test suite checks the optimiser against `scipy.optimize.linprog` on 300 random instances (penalty 0) and against brute force over every stop subset (penalty > 0). It also asserts the physical invariants: the tank never runs dry and is never overfilled.
+So $4.62 more buys 2 fewer stops. Before detours were priced in, the pure optimum made 15 stops, because tiny off-route top-ups looked free. The test suite checks the optimiser against `scipy.optimize.linprog` on 300 random instances (penalty 0) and against brute force over every stop subset (penalty > 0). It also asserts the physical invariants: the tank never runs dry and is never overfilled.
 
 ### Assumptions (all configurable)
 
 - **The truck starts with a full tank.** `start_fuel` changes this. Total cost means *money spent at the pump on this trip*; `gallons_burned` reports total consumption. A trip under 500 miles therefore costs $0 by default.
 - **Duplicate station rows:** 597 stations appear several times with different prices. Each station keeps its **lowest** posted price, and `price_samples` records how many rows were seen.
-- **Locations are city-level.** All but 8 addresses look like `"I-44, EXIT 283"`, so each station is placed at its town's coordinates (100 % of 6,738 stations matched). Stations within `corridor_miles` of the route count as on-route, and detour distance isn't added.
-- **Canadian stations** (620 rows) are kept: some US-to-US routes cross Ontario, and they are simply more expensive.
+- **Locations are city-level.** All but 8 addresses look like `"I-44, EXIT 283"`, so each station is placed at its town's coordinates (100 % of 6,738 stations matched). Stations within `corridor_miles` of the route are candidates, and the distance to the town is charged as a round-trip detour. That is conservative, because most truck stops sit right at the interstate exit.
+- **Fuel stops are US-only.** Canadian stations (620 rows) are loaded but not offered, since a cheap Windsor, ON stop on a Detroit trip would mean a border crossing. `ALLOW_CANADIAN_STATIONS=1` enables them.
+- **"Inside the USA" for coordinates** means:
+  - inside the US bounding boxes and north of the US–Mexico border line;
+  - a US town within about 60 miles, which rejects the open sea and the Bahamas;
+  - the nearest town not Canadian.
 - **The vehicle** has a 500-mile range and gets 10 mpg (`VEHICLE_RANGE_MILES`, `VEHICLE_MPG`).
 
 ---
@@ -230,11 +236,14 @@ Every setting is an environment variable; see `.env.example`. The most relevant:
 | `VEHICLE_RANGE_MILES`, `VEHICLE_MPG` | `500`, `10` |
 | `DEFAULT_STOP_PENALTY_USD`, `DEFAULT_CORRIDOR_MILES` | `10`, `5` |
 | `ROUTE_CACHE_TTL_SECONDS` | `86400` |
-| `API_THROTTLE_RATE` | `120/min` |
+| `API_THROTTLE_RATE`, `NUM_PROXIES` | `120/min`, `0`. Set `NUM_PROXIES` to the number of trusted reverse proxies, otherwise `X-Forwarded-For` is ignored. |
+| `ALLOW_CANADIAN_STATIONS` | `0` |
+| `DJANGO_HTTPS` | `0`. Set to `1` behind HTTPS to turn on redirects, secure cookies and HSTS. |
 
 ## Limitations and next steps
 
-- **Station precision is city-level.** Interstate exit numbers could be matched to OSM `motorway_junction` nodes for exit-level positions, and the detour miles could then be priced into the plan.
+- **Station precision is city-level.** Interstate exit numbers could be matched to OSM `motorway_junction` nodes for exit-level positions, which would make the detour charge exact.
+- **Remote Alaska coordinates** far from any gazetteer town are rejected as "outside the USA". A proper US boundary polygon would fix that.
 - **The public OSRM and Nominatim servers are best-effort demo services.** For production, self-host OSRM (US extract) or use a commercial router; the client takes any OSRM-compatible base URL.
 - **Fuel prices are a static snapshot.** A scheduled import with `price_updated_at` would keep them fresh, and the loaders are already idempotent.
 

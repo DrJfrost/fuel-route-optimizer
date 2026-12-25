@@ -107,7 +107,7 @@ def test_import_refreshes_the_in_memory_station_index(gazetteer, django_capture_
     assert len(get_station_index()) == 0
     with django_capture_on_commit_callbacks(execute=True):
         load_fuel_stations(FUEL_CSV)
-    assert len(get_station_index()) == 4
+    assert len(get_station_index()) == 3  # the Toronto station is stored but not offered for US trips
 
 
 def test_load_fuel_stations_rejects_wrong_header(gazetteer, tmp_path):

@@ -13,7 +13,7 @@ from apps.common.exceptions import ServiceError
 from apps.common.http import ExternalCallLog
 from apps.places.services.geocoding import Geocoder, ResolvedLocation
 from apps.routing.services.routes import RouteGeometry, get_route
-from apps.stations.index import get_station_index
+from apps.stations.index import StationIndex, get_station_index, invalidate_station_index
 from apps.stations.models import FuelStation
 from core.corridor import match_stations
 from core.optimizer import InfeasiblePlanError, plan_fuel_stops
@@ -101,53 +101,29 @@ def plan_trip(start_query: str, finish_query: str, options: PlanOptions) -> Trip
         finish = geocoder.resolve(finish_query)
         route = get_route(start.point, finish.point)
 
-    index = get_station_index()
-    if len(index) == 0:
-        msg = "Fuel station data has not been loaded (run `manage.py load_fuel_stations`)."
+    for _attempt in range(2):
+        index = get_station_index()
+        if len(index) == 0:
+            msg = "Fuel station data has not been loaded (run `manage.py load_fuel_stations`)."
+            raise StationDataMissing(msg)
+        corridor, plan, stations = _optimise(route, index, options, range_miles, mpg)
+        if stations is not None:
+            break
+        invalidate_station_index()  # data was re-imported mid-request: rebuild and retry once
+    else:
+        msg = "Fuel station data changed while planning; please retry."
         raise StationDataMissing(msg)
 
-    corridor = match_stations(
-        route.points,
-        route.distance_miles,
-        index.latitude,
-        index.longitude,
-        options.corridor_miles,
-        station_xyz=index.xyz,
-    )
-    try:
-        plan = plan_fuel_stops(
-            corridor.mile_markers,
-            index.price[corridor.station_rows],
-            route.distance_miles,
-            tank_range_miles=range_miles,
-            mpg=mpg,
-            start_fuel_miles=options.start_fuel * range_miles,
-            stop_penalty=options.stop_penalty,
-        )
-    except InfeasiblePlanError as exc:
-        details = {
-            "gap_start_mile": round(exc.gap_start_mile, 1),
-            "gap_end_mile": round(exc.gap_end_mile, 1),
-            "range_miles": range_miles,
-            "corridor_miles": options.corridor_miles,
-            "hint": "Try a wider corridor_miles or a higher start_fuel.",
-        }
-        raise NoFeasiblePlan(str(exc), details=details) from exc
-
-    rows = [purchase.candidate for purchase in plan.purchases]
-    station_ids = [int(index.ids[corridor.station_rows[row]]) for row in rows]
-    stations = FuelStation.objects.in_bulk(station_ids)
-
     stops: list[PlannedStop] = []
-    for sequence, (purchase, station_id) in enumerate(zip(plan.purchases, station_ids, strict=True), start=1):
-        station = stations[station_id]
+    for sequence, purchase in enumerate(plan.purchases, start=1):
+        station = stations[int(index.opis_ids[corridor.station_rows[purchase.candidate]])]
         gallons = _gallons(purchase.gallons)
         stops.append(
             PlannedStop(
                 sequence=sequence,
                 station=station,
                 mile_marker=round(purchase.mile_marker, 1),
-                offset_miles=round(float(corridor.offsets_miles[purchase.candidate]), 1),
+                offset_miles=round(purchase.detour_miles, 1),
                 price_per_gallon=station.retail_price,
                 gallons=gallons,
                 cost=(gallons * station.retail_price).quantize(CENT, ROUND_HALF_UP),
@@ -168,7 +144,7 @@ def plan_trip(start_query: str, finish_query: str, options: PlanOptions) -> Trip
         gallons_purchased=sum((stop.gallons for stop in stops), Decimal("0.000")),
         gallons_burned=_gallons(plan.gallons_burned),
         start_fuel_gallons=_gallons(plan.start_fuel_miles / mpg),
-        end_fuel_gallons=_gallons(plan.end_fuel_miles / mpg),
+        end_fuel_gallons=_gallons(max(plan.end_fuel_miles, 0.0) / mpg),
         candidate_stations=len(corridor),
         external_calls={
             "routing": calls.count("routing"),
@@ -177,3 +153,39 @@ def plan_trip(start_query: str, finish_query: str, options: PlanOptions) -> Trip
         },
         elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
     )
+
+
+def _optimise(route: RouteGeometry, index: StationIndex, options: PlanOptions, range_miles: float, mpg: float):
+    """Match stations, optimise, and load the chosen stations (``None`` if the index is stale)."""
+    corridor = match_stations(
+        route.points,
+        route.distance_miles,
+        index.latitude,
+        index.longitude,
+        options.corridor_miles,
+        station_xyz=index.xyz,
+    )
+    try:
+        plan = plan_fuel_stops(
+            corridor.mile_markers,
+            index.price[corridor.station_rows],
+            route.distance_miles,
+            tank_range_miles=range_miles,
+            mpg=mpg,
+            start_fuel_miles=options.start_fuel * range_miles,
+            stop_penalty=options.stop_penalty,
+            detour_miles=corridor.offsets_miles,
+        )
+    except InfeasiblePlanError as exc:
+        details = {
+            "gap_start_mile": round(exc.gap_start_mile, 1),
+            "gap_end_mile": round(exc.gap_end_mile, 1),
+            "range_miles": range_miles,
+            "corridor_miles": options.corridor_miles,
+            "hint": "Try a wider corridor_miles or a higher start_fuel.",
+        }
+        raise NoFeasiblePlan(str(exc), details=details) from exc
+
+    wanted = {int(index.opis_ids[corridor.station_rows[p.candidate]]) for p in plan.purchases}
+    stations = FuelStation.objects.in_bulk(wanted, field_name="opis_id")
+    return corridor, plan, (stations if len(stations) == len(wanted) else None)

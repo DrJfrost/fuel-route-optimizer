@@ -25,10 +25,19 @@ the best "after buying" table is a prefix minimum::
 Driving to the next station shifts the table by the leg length. Each station costs O(R) with
 numpy, so the whole plan is O(n * R): ~5 ms for 400 stations and a 500-mile tank.
 
-Exactness: with positions rounded to the unit grid, the purchase LP has an interval
-(consecutive-ones) constraint matrix, which is totally unimodular, so restricting purchases to
-whole units loses nothing. For ``stop_penalty == 0`` the result equals the LP optimum; the test
-suite checks this against ``scipy.optimize.linprog`` and against brute force for penalties.
+Detours: stations are matched within a corridor, so stopping at one ``d`` miles off the route
+means driving ``d`` there and ``d`` back. A stop is only possible when arriving with ``>= d``
+in the tank, and the fuel for the round trip is bought and paid for like any other fuel.
+
+Safety: station positions, detours and the destination are rounded *up* to the grid and the
+start fuel *down*, so grid fuel levels never exceed the real ones. The chosen stops are then
+replayed with real distances, buying only "grid target level - real level on arrival": the
+vehicle can never run dry, never holds more than a full tank, and rounding never costs money.
+
+Exactness: on grid-aligned inputs the purchase LP has an interval (consecutive-ones) constraint
+matrix, which is totally unimodular, so restricting purchases to whole units loses nothing. For
+``stop_penalty == 0`` the result equals the LP optimum; the test suite checks this against
+``scipy.optimize.linprog`` and against brute force for penalties.
 """
 
 from __future__ import annotations
@@ -58,8 +67,9 @@ class Purchase:
     mile_marker: float
     price_per_gallon: float
     gallons: float
-    fuel_on_arrival_miles: float
-    fuel_on_departure_miles: float
+    fuel_on_arrival_miles: float  # in the tank on reaching the station (after the detour there)
+    fuel_on_departure_miles: float  # in the tank when leaving the station
+    detour_miles: float = 0.0  # one way, route -> station
 
     @property
     def cost(self) -> float:
@@ -85,15 +95,20 @@ class FuelPlan:
         return sum(p.gallons for p in self.purchases)
 
     @property
+    def detour_miles(self) -> float:
+        """Extra miles driven to reach stations off the route and back."""
+        return 2 * sum(p.detour_miles for p in self.purchases)
+
+    @property
     def gallons_burned(self) -> float:
-        return self.total_miles / self.mpg
+        return (self.total_miles + self.detour_miles) / self.mpg
 
     @property
     def objective(self) -> float:
         return self.fuel_cost + self.stop_penalty * len(self.purchases)
 
 
-def plan_fuel_stops(
+def plan_fuel_stops(  # noqa: PLR0915 - one cohesive DP; splitting it hurts readability
     mile_markers: ArrayLike,
     prices_per_gallon: ArrayLike,
     total_miles: float,
@@ -102,17 +117,22 @@ def plan_fuel_stops(
     mpg: float = 10.0,
     start_fuel_miles: float | None = None,
     stop_penalty: float = 0.0,
+    detour_miles: ArrayLike | None = None,
     resolution_miles: float = 1.0,
 ) -> FuelPlan:
     """Return the cheapest refuelling plan (see module docstring).
 
-    ``start_fuel_miles`` defaults to a full tank. Raises :class:`InfeasiblePlanError` when a gap
-    between consecutive fuel opportunities exceeds what the tank can cover.
+    ``start_fuel_miles`` defaults to a full tank; ``detour_miles`` is each station's one-way
+    distance from the route (default 0). Raises :class:`InfeasiblePlanError` when no plan exists.
     """
     markers = np.asarray(mile_markers, dtype=np.float64).ravel()
     prices = np.asarray(prices_per_gallon, dtype=np.float64).ravel()
+    detours = np.zeros_like(markers) if detour_miles is None else np.asarray(detour_miles, dtype=np.float64).ravel()
     start_fuel = tank_range_miles if start_fuel_miles is None else float(start_fuel_miles)
     _validate(markers, prices, total_miles, tank_range_miles, mpg, start_fuel, stop_penalty, resolution_miles)
+    if detours.shape != markers.shape or not np.all(np.isfinite(detours)) or (detours.size and detours.min() < 0):
+        msg = "detour_miles must be non-negative, finite and match mile_markers"
+        raise ValueError(msg)
 
     def plan(purchases: tuple[Purchase, ...], end_fuel: float) -> FuelPlan:
         return FuelPlan(
@@ -129,70 +149,100 @@ def plan_fuel_stops(
         return plan((), start_fuel - total_miles)
 
     tank = int(np.floor(tank_range_miles / resolution_miles + _EPS))
-    fuel0 = int(np.floor(start_fuel / resolution_miles + _EPS))
-    dest = int(np.rint(total_miles / resolution_miles))
-    if fuel0 >= dest:  # within one grid unit of the start fuel: no stop needed
-        return plan((), max(0.0, start_fuel - total_miles))
+    fuel0 = int(np.floor(start_fuel / resolution_miles + _EPS))  # round down: never overstate fuel
+    dest = int(np.ceil(total_miles / resolution_miles - _EPS))  # round up: never understate distance
 
-    # Snap stations to the unit grid; keep only the cheapest station per grid cell and drop
-    # anything at/after the destination (fuel bought there is never useful).
-    units = np.rint(np.clip(markers, 0.0, total_miles) / resolution_miles).astype(np.int64)
-    order = np.lexsort((np.arange(units.size), prices, units))
+    # Snap stations up to the grid; keep the cheapest station per grid cell (then the closest to
+    # the route) and drop anything at/after the destination (fuel bought there is never useful).
+    clipped = np.clip(markers, 0.0, total_miles)
+    units = np.ceil(clipped / resolution_miles - _EPS).astype(np.int64)
+    order = np.lexsort((np.arange(units.size), detours, prices, units))
     units, cand = units[order], order
     first_in_cell = np.concatenate(([True], units[1:] != units[:-1])) if units.size else np.empty(0, bool)
     keep = first_in_cell & (units < dest)
     cand, x = cand[keep], units[keep]
     cost_per_unit = prices[cand] * (resolution_miles / mpg)
+    detour_units = np.ceil(detours[cand] / resolution_miles - _EPS).astype(np.int64)
+    # A station rounded up to grid cell x sits ``ahead`` miles before it; filling to grid level L
+    # means holding L + ahead at the real station, so cap L to keep that within the tank.
+    ahead = x * resolution_miles - clipped[cand]
+    fill_cap = tank - np.ceil(ahead / resolution_miles - _EPS).astype(np.int64)
 
     _check_reachability(x, cand, markers, fuel0, tank, dest, total_miles, resolution_miles, start_fuel)
 
     n = x.size
     levels = np.arange(tank + 1)
-    back = np.empty((n, tank + 1), dtype=np.int32)  # fuel level before buying, per level after
+    took = np.zeros((n, tank + 1), dtype=bool)
+    back = np.empty((n, tank + 1), dtype=np.int32)  # on-route level before the stop, per level after
     arr = np.full(tank + 1, np.inf)
     arr[fuel0 - x[0]] = 0.0
 
     for k in range(n):
+        d = int(detour_units[k])
+        # Stopping: arrive on route with f >= d, reach the station with f - d, fill to g' and
+        # return to the route with h = g' - d. Cost = arr[f] + penalty + (h + 2d - f) * c, so
+        # the best f for each h is a prefix minimum of arr[f] - f*c over d <= f < h + 2d.
         shifted = arr - levels * cost_per_unit[k]
+        shifted[:d] = np.inf
         prefix_min = np.minimum.accumulate(shifted)
         prefix_arg = np.maximum.accumulate(np.where(shifted <= prefix_min, levels, 0))
+        last_f = np.clip(levels + 2 * d - 1, 0, tank)
+        valid = (levels + 2 * d - 1 >= 0) & (levels + d <= fill_cap[k])
 
         buy = np.full(tank + 1, np.inf)
-        buy[1:] = prefix_min[:-1] + stop_penalty + levels[1:] * cost_per_unit[k]
+        buy[valid] = stop_penalty + (levels[valid] + 2 * d) * cost_per_unit[k] + prefix_min[last_f[valid]]
         take = buy < arr - _EPS
+        took[k] = take
+        back[k] = np.where(take, prefix_arg[last_f], levels)
         after = np.where(take, buy, arr)
-        back[k] = np.where(take, np.concatenate(([0], prefix_arg[:-1])), levels)
 
         leg = (x[k + 1] if k + 1 < n else dest) - x[k]
         arr = np.full(tank + 1, np.inf)
         arr[: tank + 1 - leg] = after[leg:]
 
     end_level = int(np.argmin(arr))
-    if not np.isfinite(arr[end_level]):  # pragma: no cover - guarded by _check_reachability
-        msg = "No feasible refuelling plan exists for this route"
+    if not np.isfinite(arr[end_level]):
+        msg = (
+            "No feasible refuelling plan: the stations within reach are too far off the route to "
+            "get to with the fuel available."
+        )
         raise InfeasiblePlanError(msg, gap_start_mile=0.0, gap_end_mile=float(total_miles))
 
-    purchases: list[Purchase] = []
+    # Backtrack the chosen stops and their grid fill targets (level in the tank at the station).
+    stops: list[tuple[int, float]] = []
     level = end_level
     for k in range(n - 1, -1, -1):
         leg = int((x[k + 1] if k + 1 < n else dest) - x[k])
         level_after = level + leg
-        level_before = int(back[k, level_after])
-        if level_after > level_before:
-            row = int(cand[k])
+        if took[k, level_after]:
+            stops.append((int(cand[k]), (level_after + int(detour_units[k])) * resolution_miles + float(ahead[k])))
+            level = int(back[k, level_after])
+        else:
+            level = level_after
+    stops.reverse()
+
+    # Replay with real distances: buy only what reaches the grid target.
+    purchases: list[Purchase] = []
+    fuel, mile = start_fuel, 0.0
+    for row, target in stops:
+        fuel -= clipped[row] - mile + detours[row]
+        bought = max(0.0, target - fuel)
+        if bought > _EPS:
             purchases.append(
                 Purchase(
                     candidate=row,
                     mile_marker=float(markers[row]),
                     price_per_gallon=float(prices[row]),
-                    gallons=(level_after - level_before) * resolution_miles / mpg,
-                    fuel_on_arrival_miles=level_before * resolution_miles,
-                    fuel_on_departure_miles=level_after * resolution_miles,
+                    gallons=bought / mpg,
+                    fuel_on_arrival_miles=fuel,
+                    fuel_on_departure_miles=fuel + bought,
+                    detour_miles=float(detours[row]),
                 )
             )
-        level = level_before
-    purchases.reverse()
-    return plan(tuple(purchases), end_level * resolution_miles)
+            fuel += bought
+        fuel -= detours[row]
+        mile = float(clipped[row])
+    return plan(tuple(purchases), fuel - (total_miles - mile))
 
 
 def _validate(

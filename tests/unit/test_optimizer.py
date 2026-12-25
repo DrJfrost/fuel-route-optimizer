@@ -56,24 +56,25 @@ def brute_force_objective(positions, prices, total, tank, start_fuel, mpg, penal
     return best
 
 
-GRID_TOLERANCE = 1.5  # start fuel is floored and positions rounded to the 1-mile grid
+TOLERANCE = 1e-6  # reported levels come from a real-valued replay
 
 
 def simulate(plan: FuelPlan, tank: float):
     """Replay the plan with real-valued miles; return the lowest and highest fuel levels seen."""
     fuel, mile, low, high = plan.start_fuel_miles, 0.0, plan.start_fuel_miles, plan.start_fuel_miles
     for purchase in plan.purchases:
-        fuel -= purchase.mile_marker - mile
+        fuel -= max(purchase.mile_marker, 0.0) - mile + purchase.detour_miles
         low = min(low, fuel)
-        assert fuel == pytest.approx(purchase.fuel_on_arrival_miles, abs=GRID_TOLERANCE)
+        assert fuel == pytest.approx(purchase.fuel_on_arrival_miles, abs=TOLERANCE)
         fuel += purchase.gallons * plan.mpg
         high = max(high, fuel)
-        assert fuel == pytest.approx(purchase.fuel_on_departure_miles, abs=GRID_TOLERANCE)
-        mile = purchase.mile_marker
+        assert fuel == pytest.approx(purchase.fuel_on_departure_miles, abs=TOLERANCE)
+        fuel -= purchase.detour_miles
+        mile = max(purchase.mile_marker, 0.0)
     fuel -= plan.total_miles - mile
     low = min(low, fuel)
-    assert fuel == pytest.approx(plan.end_fuel_miles, abs=GRID_TOLERANCE)
-    assert high <= tank + GRID_TOLERANCE
+    assert fuel == pytest.approx(plan.end_fuel_miles, abs=TOLERANCE)
+    assert high <= tank + TOLERANCE
     return low, high
 
 
@@ -86,10 +87,58 @@ def test_no_stop_when_start_fuel_covers_trip():
     assert plan.gallons_burned == 45
 
 
-def test_trip_within_one_grid_unit_of_start_fuel_needs_no_stop():
-    plan = plan_fuel_stops([], [], 500.3, start_fuel_miles=500)  # rounds to the same 1-mile cell
+def test_rounding_never_stretches_the_range():
+    # 500.3 miles on 500 miles of fuel is impossible, even though it rounds to 500.
+    with pytest.raises(InfeasiblePlanError):
+        plan_fuel_stops([], [], 500.3, start_fuel_miles=500)
+    # A gap of 500.6 miles between stations must not slip through as "501 - 0.4".
+    with pytest.raises(InfeasiblePlanError):
+        plan_fuel_stops([0.4, 501.0], [3.0, 3.0], 900, start_fuel_miles=0.4)
+
+
+def test_fractional_start_fuel_just_covering_the_trip_needs_no_stop():
+    plan = plan_fuel_stops([], [], 499.6, start_fuel_miles=499.9)
     assert plan.purchases == ()
-    assert plan.end_fuel_miles == 0
+    assert plan.end_fuel_miles == pytest.approx(0.3)
+
+
+def test_detour_fuel_is_bought_and_counted():
+    # Station 300 miles in, 4 miles off the route: the vehicle drives 8 extra miles.
+    plan = plan_fuel_stops([300], [3.0], 600, detour_miles=[4.0])
+    (stop,) = plan.purchases
+    assert stop.detour_miles == 4.0
+    assert stop.gallons == pytest.approx((100 + 8) / 10)
+    assert stop.fuel_on_arrival_miles == 200 - 4
+    assert plan.detour_miles == 8.0
+    assert plan.gallons_burned == pytest.approx(60.8)
+
+
+def test_unreachable_detour_is_avoided_or_infeasible():
+    # Arriving at the junction with 3 miles left cannot reach a station 4 miles off the route.
+    with pytest.raises(InfeasiblePlanError, match="too far off the route"):
+        plan_fuel_stops([497], [3.0], 900, detour_miles=[4.0])
+    # ...but an on-route station slightly earlier is used instead.
+    plan = plan_fuel_stops([490, 497], [3.5, 3.0], 900, detour_miles=[0.0, 4.0])
+    assert plan.purchases[0].mile_marker == 490
+
+
+def test_detour_makes_a_nearer_station_competitive():
+    # Same price; the off-route station costs 10 extra miles of fuel, so the on-route one wins.
+    plan = plan_fuel_stops([300, 301], [3.0, 3.0], 700, detour_miles=[5.0, 0.0], stop_penalty=0)
+    assert [p.candidate for p in plan.purchases] == [1]
+
+
+def test_rounding_never_overfills_the_tank():
+    plan = plan_fuel_stops([0.3, 400.2], [3.0, 3.5], 900, start_fuel_miles=1.5)  # fills up at mile 0.3
+    assert plan.purchases[0].fuel_on_departure_miles <= 500
+    assert plan.end_fuel_miles >= 0
+
+
+def test_detour_validation():
+    with pytest.raises(ValueError, match="detour_miles"):
+        plan_fuel_stops([100], [3.0], 600, detour_miles=[-1.0])
+    with pytest.raises(ValueError, match="detour_miles"):
+        plan_fuel_stops([100], [3.0], 600, detour_miles=[1.0, 2.0])
 
 
 def test_single_top_up_buys_only_what_is_needed():
@@ -149,7 +198,8 @@ def test_station_at_or_after_destination_is_never_used():
 def test_fractional_positions_and_custom_resolution():
     plan = plan_fuel_stops([250.4], [3.0], 600.6, resolution_miles=0.1)
     (stop,) = plan.purchases
-    assert stop.gallons == pytest.approx(10.06, abs=0.011)
+    assert stop.gallons == pytest.approx(10.06, abs=1e-9)
+    assert plan.end_fuel_miles == pytest.approx(0.0, abs=1e-9)
 
 
 def test_custom_mpg_and_tank():
@@ -236,22 +286,26 @@ def test_stop_penalty_matches_brute_force(instance, penalty):
 
 @settings(max_examples=150, deadline=None)
 @given(
-    st.integers(500, 3000),
-    st.lists(st.tuples(st.integers(0, 3000), st.floats(2.5, 5.0)), min_size=1, max_size=80),
+    st.floats(500, 3000),
+    st.lists(st.tuples(st.floats(0, 3000), st.floats(2.5, 5.0), st.floats(0, 5)), min_size=1, max_size=80),
     st.sampled_from([0.0, 10.0]),
     st.floats(0.0, 1.0),
 )
 def test_plans_never_run_dry_or_overfill(total, stations, penalty, start_fraction):
-    positions = [min(pos, total) for pos, _ in stations]
-    prices = [price for _, price in stations]
+    positions = [min(pos, total) for pos, _, _ in stations]
+    prices = [price for _, price, _ in stations]
+    detours = [detour for _, _, detour in stations]
     try:
-        plan = plan_fuel_stops(positions, prices, total, start_fuel_miles=500 * start_fraction, stop_penalty=penalty)
+        plan = plan_fuel_stops(
+            positions, prices, total, start_fuel_miles=500 * start_fraction, stop_penalty=penalty, detour_miles=detours
+        )
     except InfeasiblePlanError:
         return
-    low, _ = simulate(plan, tank=500)
-    assert low >= -GRID_TOLERANCE
+    low, high = simulate(plan, tank=500)
+    assert low >= -1e-6  # real (unrounded) fuel never goes negative
+    assert high <= 500 + 1e-6  # and the tank is never overfilled
     assert plan.gallons_purchased + plan.start_fuel_miles / 10 == pytest.approx(
-        plan.gallons_burned + plan.end_fuel_miles / 10, abs=0.2
+        plan.gallons_burned + plan.end_fuel_miles / 10, abs=0.3
     )
     assert all(p.gallons > 0 for p in plan.purchases)
     assert [p.mile_marker for p in plan.purchases] == sorted(p.mile_marker for p in plan.purchases)

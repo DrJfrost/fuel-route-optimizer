@@ -8,7 +8,7 @@ from apps.routing.services.routes import get_route
 from apps.stations.index import get_station_index, invalidate_station_index
 from apps.stations.models import FuelStation
 from core.geo import LatLon
-from tests.conftest import EAST, ROUTE_POINTS, WEST, osrm_payload
+from tests.conftest import EAST, ROUTE_POINTS, WEST, make_place, make_station, osrm_payload
 
 pytestmark = pytest.mark.django_db
 
@@ -23,13 +23,17 @@ def test_plans_one_stop_at_the_cheapest_reachable_station(world, osrm_ok):
     (stop,) = plan.stops
     assert stop.station == world["stations"]["mile_440"]  # $2.79, cheapest within range
     assert stop.mile_marker == pytest.approx(457, abs=2)
-    # Arrives with ~43 miles left, buys exactly what is needed to finish with an empty tank.
-    assert stop.gallons == Decimal(str(round(plan.route.distance_miles - 500, 0) / 10)).quantize(Decimal("0.001"))
+    # Buys what is needed to finish, including the 2 x 0.7 mi detour to the station's town;
+    # the grid rounds distances up, so the margin is positive but under 0.25 gal.
+    assert stop.offset_miles == 0.7
+    needed = (plan.route.distance_miles - 500 + 2 * 0.69) / 10
+    assert needed <= float(stop.gallons) <= needed + 0.25
     assert stop.cost == (stop.gallons * Decimal("2.79")).quantize(Decimal("0.01"))
     assert plan.total_cost == stop.cost
     assert plan.gallons_purchased == stop.gallons
     assert plan.start_fuel_gallons == Decimal("50.000")
-    assert plan.end_fuel_gallons == Decimal("0.000")
+    assert Decimal("0.000") <= plan.end_fuel_gallons < Decimal("0.25")
+    assert float(plan.gallons_burned) == pytest.approx((plan.route.distance_miles + 1.4) / 10, abs=0.01)
     assert plan.average_price_paid == Decimal("2.790")
     assert plan.external_calls == {"routing": 1, "geocoding": 0, "total": 1}
 
@@ -54,6 +58,7 @@ def test_stop_penalty_controls_micro_stops(world, osrm_ok):
 
 
 def test_short_trip_needs_no_stop(world, upstream):
+    make_place("Midway", "KS", 38.0, -97.75)  # coordinates must be near a US town
     upstream.on("osrm.test", osrm_payload(ROUTE_POINTS[:10]))
     plan = plan_trip("Westville, KS", "38.0,-97.75", DEFAULTS)
     assert plan.stops == ()
@@ -109,6 +114,7 @@ def test_route_with_empty_geometry_falls_back_to_straight_line(upstream):
 def test_station_index_is_reused_until_data_changes(world):
     first = get_station_index()
     assert len(first) == 6
+    assert set(first.opis_ids) == {1, 2, 3, 4, 5, 6}
     assert get_station_index() is first
     invalidate_station_index()
     assert get_station_index() is not first
@@ -119,3 +125,49 @@ def test_empty_station_index(db):
     assert len(index) == 0
     assert index.version == "empty"
     assert index.xyz.shape == (0, 3)
+
+
+def test_canadian_stations_are_excluded_unless_allowed(world, settings):
+    make_station(99, 38.0, -95.0, "1.00000000", city="Windsor", region="ON", country="CA")
+    assert 99 not in get_station_index().opis_ids
+    settings.ALLOW_CANADIAN_STATIONS = True
+    invalidate_station_index()
+    assert 99 in get_station_index().opis_ids
+
+
+def test_reimport_during_a_request_is_retried_not_a_500(world, osrm_ok, monkeypatch):
+    """Station primary keys change on reload; lookups use the stable OPIS id and retry once."""
+    import apps.routing.services.planner as planner_module
+
+    real_optimise = planner_module._optimise
+    calls = []
+
+    def flaky(*args, **kwargs):
+        corridor, plan, stations = real_optimise(*args, **kwargs)
+        calls.append(1)
+        return corridor, plan, (None if len(calls) == 1 else stations)  # first attempt sees stale data
+
+    monkeypatch.setattr(planner_module, "_optimise", flaky)
+    plan = plan_trip("Westville, KS", "Eastburg, IL", DEFAULTS)
+    assert len(calls) == 2
+    assert plan.stops[0].station.city == "Rolla"
+
+
+def test_persistently_stale_data_reports_503(world, osrm_ok, monkeypatch):
+    import apps.routing.services.planner as planner_module
+
+    real_optimise = planner_module._optimise
+    monkeypatch.setattr(planner_module, "_optimise", lambda *a, **k: (*real_optimise(*a, **k)[:2], None))
+    with pytest.raises(StationDataMissing, match="changed while planning"):
+        plan_trip("Westville, KS", "Eastburg, IL", DEFAULTS)
+
+
+def test_station_lookup_survives_a_reload_with_new_primary_keys(world, osrm_ok):
+    before = plan_trip("Westville, KS", "Eastburg, IL", DEFAULTS).stops[0].station
+    for station in FuelStation.objects.all():  # simulate `load_fuel_stations --force`
+        station.delete()
+        station.pk = None
+        station.save()
+    after = plan_trip("Westville, KS", "Eastburg, IL", DEFAULTS).stops[0].station
+    assert after.opis_id == before.opis_id
+    assert after.pk != before.pk

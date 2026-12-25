@@ -25,6 +25,9 @@ def places():
     make_place("St. Louis", "MO", 38.627, -90.198, population=279_695)
     make_place("McCalla", "AL", 33.3, -87.0)
     make_place("Toronto", "ON", 43.65, -79.38, population=2_700_000)
+    make_place("Imperial Beach", "CA", 32.58, -117.11, population=26_000)
+    make_place("El Paso", "TX", 31.76, -106.49, population=678_000)
+    make_place("Brownsville", "TX", 25.90, -97.50, population=186_000)
 
 
 @pytest.fixture
@@ -74,10 +77,24 @@ def test_resolve_coordinates(places, geocoder):
     location = geocoder.resolve("(40.7128, -74.0060)")
     assert location.source == "coordinates"
     assert location.label == "40.71280, -74.00600 (near New York City, NY)"
-    assert geocoder.resolve("38.5 -100.1").label == "38.50000, -100.10000"  # nothing nearby
+    assert geocoder.resolve("32.7157,-117.1611").label.endswith("(near Imperial Beach, CA)")  # San Diego
+    assert geocoder.resolve("31.7619,-106.485").source == "coordinates"  # El Paso
 
 
-@pytest.mark.parametrize("text", ["43.65,-79.38", "51.5,-0.12", "-33.9,151.2"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "43.65,-79.38",  # Toronto: inside the CONUS box, nearest town is Canadian
+        "32.5149,-117.0382",  # Tijuana, next to Imperial Beach
+        "31.6904,-106.4245",  # Ciudad Juarez, next to El Paso
+        "25.8690,-97.5027",  # Matamoros, next to Brownsville
+        "25.6866,-100.3161",  # Monterrey
+        "25.03,-77.40",  # Nassau, Bahamas: inside the box, no US town nearby
+        "38.5 -100.1",  # no gazetteer town within reach in this fixture
+        "51.5,-0.12",
+        "-33.9,151.2",
+    ],
+)
 def test_coordinates_outside_usa_are_rejected(places, geocoder, text):
     with pytest.raises(LocationOutsideUSA):
         geocoder.resolve(text)

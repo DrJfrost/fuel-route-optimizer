@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+import numpy as np
 from django.conf import settings
 from django.core.cache import cache
 from rest_framework import status
@@ -29,14 +30,28 @@ _COUNTRY_SUFFIX = re.compile(r"[,\s]+(?:u\.?s\.?a?\.?|united states(?: of americ
 _ZIP_SUFFIX = re.compile(r"\s+\d{5}(?:-\d{4})?\s*$")
 _NEGATIVE_CACHE_TTL = 60 * 60
 
-# Coarse bounding boxes: contiguous US, Alaska, Hawaii, Puerto Rico. Combined with the
-# nearest-gazetteer-town check this rejects most points in Canada, the oceans, etc.
+# Coarse bounding boxes: contiguous US, Alaska, Hawaii, Puerto Rico. Combined with the border
+# line below and the "a US town must be nearby" check this rejects Canada, Mexico and the sea.
 _US_BOXES = (
     (24.3, 49.5, -125.0, -66.8),
     (51.0, 71.6, -180.0, -129.9),
     (18.8, 22.4, -160.6, -154.7),
     (17.8, 18.6, -67.4, -65.1),
 )
+
+
+# US-Mexico border as (longitude, latitude) vertices, west to east: the land border to El Paso,
+# then the Rio Grande. Accurate to a few miles, plenty to tell Tijuana from San Diego.
+_MEXICO_BORDER = np.array(
+    [
+        (-117.13, 32.53), (-114.72, 32.72), (-114.81, 32.49), (-111.07, 31.33), (-108.21, 31.33),
+        (-108.20, 31.78), (-106.53, 31.78), (-105.85, 31.25), (-104.90, 30.55), (-104.37, 29.54),
+        (-103.78, 29.25), (-103.30, 28.98), (-102.95, 29.17), (-102.40, 29.77), (-101.56, 29.79),
+        (-100.90, 29.34), (-100.50, 28.70), (-99.51, 27.49), (-99.27, 26.90), (-99.02, 26.40),
+        (-98.82, 26.36), (-98.26, 26.07), (-97.50, 25.88), (-97.14, 25.96),
+    ]
+)  # fmt: skip
+_NEARBY_TOWN_DEGREES = 1.0
 
 
 class LocationNotFound(ServiceError):
@@ -91,6 +106,11 @@ def find_place(name: str, region: str | None) -> Place | None:
             if match:
                 return match
     return None
+
+
+def south_of_mexico_border(point: LatLon) -> bool:
+    lons, lats = _MEXICO_BORDER[:, 0], _MEXICO_BORDER[:, 1]
+    return bool(lons[0] <= point.lon <= lons[-1] and point.lat < np.interp(point.lon, lons, lats))
 
 
 def in_us_bounding_boxes(point: LatLon) -> bool:
@@ -149,12 +169,14 @@ class Geocoder:
         except ValueError as exc:
             raise LocationNotFound(str(exc), details={"query": text}) from exc
         outside = LocationOutsideUSA(f"The coordinates {lat}, {lon} are not within the USA.", details={"query": text})
-        if not in_us_bounding_boxes(point):
+        if not in_us_bounding_boxes(point) or south_of_mexico_border(point):
             raise outside
-        nearest = nearest_place(point)
-        if nearest is not None and nearest.country != "US":  # e.g. Toronto is inside the CONUS box
+        nearest = nearest_place(point, search_degrees=_NEARBY_TOWN_DEGREES)
+        # No town at all within ~60 miles means open sea (e.g. the Bahamas sit inside the CONUS
+        # box); the nearest town being Canadian catches Toronto, also inside the box.
+        if nearest is None or nearest.country != "US":
             raise outside
-        label = f"{lat:.5f}, {lon:.5f}" + (f" (near {nearest.label})" if nearest else "")
+        label = f"{lat:.5f}, {lon:.5f} (near {nearest.label})"
         return ResolvedLocation(text, label, lat, lon, "coordinates")
 
     def _from_fallback(self, text: str, *, original: str) -> ResolvedLocation:
