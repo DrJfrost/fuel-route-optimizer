@@ -1,0 +1,16 @@
+name,region,country,target_name,latitude,longitude,note
+New York,NY,US,New York City,,,GeoNames only has the state (ADM1) under this name; user input means the city
+NYC,NY,US,New York City,,,common abbreviation in user input
+Sudbury,ON,CA,Greater Sudbury,,,fuel file city; GeoNames uses the amalgamated city name
+Willow Beach,AZ,US,Willow Beach,35.87026,-114.65942,fuel file city; GeoNames lists it only as a spot feature (marina)
+Willington,CT,US,Town of Willington,,,New England town (GeoNames ADM3)
+Dundee,IL,US,West Dundee,,,fuel file city; I-90 interchange serves West/East Dundee
+Pueblo Of Acoma,NM,US,Acoma Pueblo,,,fuel file city
+Crescent,PA,US,Township of Crescent,,,fuel file city (GeoNames ADM3)
+Alburgh,VT,US,Town of Alburgh,,,New England town (GeoNames ADM3)
+Baileyville,ME,US,Town of Baileyville,,,New England town (GeoNames ADM3)
+Hot Springs National Park,AR,US,Hot Springs,,,postal name of Hot Springs
+Derby,VT,US,Town of Derby,,,New England town (GeoNames ADM3)
+Corinth,ME,US,Town of Corinth,,,New England town (GeoNames ADM3)
+Jacumba,CA,US,Jacumba Hot Springs,,,fuel file city
+East Lyme,CT,US,Town of East Lyme,,,New England town (GeoNames ADM3)

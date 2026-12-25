@@ -1,0 +1,27 @@
+# Coverage configuration (used by pytest-cov: see [tool.pytest.ini_options] in pyproject.toml)
+[run]
+branch = True
+source =
+    apps
+    config
+    core
+omit =
+    */migrations/*
+    config/asgi.py
+    config/wsgi.py
+    config/settings/base.py
+parallel = False
+
+[report]
+fail_under = 95
+show_missing = True
+skip_covered = False
+precision = 1
+exclude_also =
+    pragma: no cover
+    if TYPE_CHECKING:
+    raise NotImplementedError
+    if __name__ == .__main__.:
+
+[html]
+directory = htmlcov

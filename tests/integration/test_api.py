@@ -1,0 +1,198 @@
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from django.urls import reverse
+from rest_framework.test import APIClient
+from rest_framework.throttling import AnonRateThrottle
+
+from apps.routing.serializers import RoutePlanResponseSerializer
+from apps.routing.views import RoutePlanView
+from apps.stations.models import FuelStation
+
+pytestmark = pytest.mark.django_db
+URL = "/api/v1/route/"
+TRIP = {"start": "Westville, KS", "finish": "Eastburg, IL"}
+
+
+@pytest.fixture
+def api():
+    return APIClient()
+
+
+def test_get_returns_full_plan(api, world, osrm_ok):
+    response = api.get(URL, TRIP)
+    assert response.status_code == 200
+    body = response.json()
+
+    assert body["start"] == {
+        "query": "Westville, KS",
+        "label": "Westville, KS",
+        "latitude": 38.0,
+        "longitude": -100.0,
+        "source": "gazetteer",
+    }
+    assert body["vehicle"] == {"range_miles": 500.0, "mpg": 10.0, "tank_gallons": 50.0}
+    assert body["options"] == {"start_fuel": 1.0, "stop_penalty": 10.0, "corridor_miles": 5.0}
+    (stop,) = body["fuel_stops"]
+    assert stop["station"]["city"] == "Rolla"
+    assert stop["price_per_gallon"] == 2.79
+    assert body["summary"]["total_fuel_cost"] == stop["cost"]
+    assert body["summary"]["stops"] == 1
+    assert body["meta"]["external_api_calls"] == {"routing": 1, "geocoding": 0, "total": 1}
+    assert body["meta"]["route_cached"] is False
+
+    kinds = [f["properties"]["kind"] for f in body["map"]["geojson"]["features"]]
+    assert kinds == ["route", "start", "finish", "fuel_stop"]
+    line = body["map"]["geojson"]["features"][0]["geometry"]
+    assert line["type"] == "LineString"
+    assert line["coordinates"][0] == [-100.0, 38.0]  # GeoJSON is [lon, lat]
+    assert body["route"]["points"] == len(line["coordinates"])
+
+
+def test_response_matches_documented_schema(api, world, osrm_ok, settings):
+    settings.ALLOWED_HOSTS = ["fuel.example.com"]  # "testserver" is not a valid URL host
+    body = api.get(URL, TRIP, HTTP_HOST="fuel.example.com").json()
+    assert body["map"]["url"].startswith("http://fuel.example.com/api/v1/route/map/?")
+    serializer = RoutePlanResponseSerializer(data=body)
+    assert serializer.is_valid(), serializer.errors
+
+
+def test_post_json_body_and_custom_options(api, world, osrm_ok):
+    response = api.post(URL, {**TRIP, "stop_penalty": 0, "corridor_miles": 0.5}, format="json")
+    assert response.status_code == 200
+    body = response.json()
+    assert [s["station"]["city"] for s in body["fuel_stops"]] == ["Butler", "Saint Louis"]
+    query = parse_qs(urlparse(body["map"]["url"]).query)
+    assert query == {"start": ["Westville, KS"], "finish": ["Eastburg, IL"], "stop_penalty": ["0.0"],
+                     "corridor_miles": ["0.5"]}  # fmt: skip
+
+
+def test_repeat_request_is_served_from_cache(api, world, osrm_ok, upstream):
+    api.get(URL, TRIP)
+    body = api.get(URL, TRIP).json()
+    assert body["meta"]["route_cached"] is True
+    assert body["meta"]["external_api_calls"]["total"] == 0
+    assert upstream.count() == 1
+
+
+@pytest.mark.parametrize(
+    ("params", "field"),
+    [
+        ({"finish": "Eastburg, IL"}, "start"),
+        ({**TRIP, "start_fuel": 1.5}, "start_fuel"),
+        ({**TRIP, "corridor_miles": 100}, "corridor_miles"),
+        ({**TRIP, "stop_penalty": -1}, "stop_penalty"),
+        ({**TRIP, "start": "x" * 201}, "start"),
+    ],
+)
+def test_invalid_parameters_return_400_envelope(api, db, params, field):
+    response = api.get(URL, params)
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_request"
+    assert field in error["details"]
+
+
+def test_unknown_location_returns_422(api, world, upstream):
+    upstream.on("nominatim.test", httpx.Response(200, json=[]))
+    response = api.get(URL, {"start": "Atlantis", "finish": "Eastburg, IL"})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "location_not_found"
+
+
+def test_location_outside_usa_returns_422(api, world):
+    response = api.get(URL, {"start": "Toronto, ON", "finish": "Eastburg, IL"})
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "location_outside_usa"
+
+
+def test_no_route_returns_422(api, world, upstream):
+    upstream.on("osrm.test", httpx.Response(400, json={"code": "NoRoute", "message": "Impossible route"}))
+    response = api.get(URL, TRIP)
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "no_route"
+
+
+def test_infeasible_fuel_plan_returns_422_with_gap(api, world, osrm_ok):
+    response = api.get(URL, {**TRIP, "start_fuel": 0.05})
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == "no_feasible_fuel_plan"
+    assert error["details"]["gap_start_mile"] == 0
+
+
+def test_routing_outage_returns_503(api, world, upstream):
+    upstream.on("osrm.test", httpx.Response(500))
+    upstream.on("osrm-fallback.test", httpx.Response(500))
+    response = api.get(URL, TRIP)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "upstream_unavailable"
+
+
+def test_missing_station_data_returns_503(api, world, osrm_ok):
+    FuelStation.objects.all().delete()
+    response = api.get(URL, TRIP)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "station_data_not_loaded"
+
+
+def test_rate_limiting_uses_error_envelope(api, world, osrm_ok, monkeypatch):
+    class TwoPerMinute(AnonRateThrottle):
+        rate = "2/min"
+
+    monkeypatch.setattr(RoutePlanView, "throttle_classes", [TwoPerMinute])
+    statuses = [api.get(URL, TRIP).status_code for _ in range(3)]
+    assert statuses == [200, 200, 429]
+    error = api.get(URL, TRIP).json()["error"]
+    assert error["code"] == "throttled"
+    assert error["details"]["wait_seconds"] > 0
+
+
+# --- Map page ------------------------------------------------------------------------------------
+MAP = reverse("route-map")
+
+
+def test_map_without_parameters_shows_the_form(client, db):
+    response = client.get(MAP)
+    assert response.status_code == 200
+    html = response.content.decode()
+    assert 'name="start"' in html
+    assert response.context["plan"] is None
+    csp = response.headers["Content-Security-Policy"]
+    assert "script-src 'self' 'nonce-" in csp
+    assert "frame-ancestors 'none'" in csp
+
+
+def test_map_renders_plan_without_extra_routing_calls(client, api, world, osrm_ok, upstream):
+    api_body = api.get(URL, TRIP).json()
+    response = client.get(urlparse(api_body["map"]["url"]).path + "?" + urlparse(api_body["map"]["url"]).query)
+    assert response.status_code == 200
+    html = response.content.decode()
+    assert "STATION 4" in html
+    assert 'id="plan-data"' in html
+    assert response.context["plan"]["meta"]["route_cached"] is True
+    assert upstream.count() == 1  # the API call only
+
+
+def test_map_reports_validation_and_service_errors(client, world, upstream):
+    bad = client.get(MAP, {"start": "Westville, KS", "finish": "Eastburg, IL", "start_fuel": 7})
+    assert bad.status_code == 400
+    assert "valid start and finish" in bad.content.decode()
+
+    upstream.on("nominatim.test", httpx.Response(200, json=[]))
+    missing = client.get(MAP, {"start": "Atlantis", "finish": "Eastburg, IL"})
+    assert missing.status_code == 422
+    assert "Could not find" in missing.content.decode()
+
+
+def test_root_redirects_to_map(client):
+    response = client.get("/")
+    assert response.status_code == 302
+    assert response.headers["Location"] == MAP
+
+
+def test_large_responses_are_gzip_compressed(client, world, osrm_ok):
+    response = client.get(URL, TRIP, HTTP_ACCEPT_ENCODING="gzip")
+    assert response.status_code == 200
+    assert response.headers["Content-Encoding"] == "gzip"

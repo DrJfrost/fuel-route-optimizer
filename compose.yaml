@@ -1,0 +1,66 @@
+name: fuel-route-optimizer
+
+x-database-env: &database-env
+  POSTGRES_DB: fuelroute
+  POSTGRES_USER: fuelroute
+  POSTGRES_PASSWORD: fuelroute
+
+services:
+  db:
+    image: postgres:19-alpine
+    environment: *database-env
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fuelroute -d fuelroute"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:8.12-alpine
+    # Cache only: no persistence, bounded memory with LRU eviction.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  web:
+    build:
+      context: .
+      target: runtime
+    image: fuel-route-optimizer:latest
+    ports:
+      - "${WEB_PORT:-8000}:8000"
+    environment:
+      DATABASE_URL: postgres://fuelroute:fuelroute@db:5432/fuelroute
+      REDIS_URL: redis://redis:6379/0
+      DJANGO_DEBUG: "0"
+      # Local demo key only; set DJANGO_SECRET_KEY in your shell/.env for anything real.
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-compose-local-demo-key-change-me-3d9f1c7e2b8a4f60}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,0.0.0.0,host.docker.internal}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: dev
+    environment:
+      TEST_DATABASE_URL: postgres://fuelroute:fuelroute@db:5432/fuelroute
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["pytest", "-p", "no:cacheprovider"]
+
+volumes:
+  pgdata:

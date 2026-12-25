@@ -1,0 +1,12 @@
+OPIS Truckstop ID,Truckstop Name,Address,City,State,Rack ID,Retail Price
+1,ALPHA STOP,"I-70, EXIT 1",Westville                    ,KS,100,3.500
+1,ALPHA STOP #1,"I-70,  EXIT 1",Westville,KS,100,3.250
+1,ALPHA STOP,"I-70, EXIT 1",Westville,KS,100,3.750
+2,MC STOP,US-50,Mc Calla,AL,200,3.10
+3,SAINT STOP,I-44,St. Louis,MO,,2.95
+4,MAPLE LEAF,HWY 401,Toronto,ON,300,4.40
+5,NOWHERE,SR-1,Atlantis,ZZ,1,3.00
+6,LOST,SR-2,Unknownville,TX,1,3.00
+7,BROKEN,SR-3,Westville,KS,1,not-a-price
+8,NEGATIVE,SR-4,Westville,KS,1,-1
+x,BADID,SR-5,Westville,KS,1,3.00

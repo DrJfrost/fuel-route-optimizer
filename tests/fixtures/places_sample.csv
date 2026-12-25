@@ -1,0 +1,8 @@
+geoname_id,name,region,country,latitude,longitude,population,feature_code,alias_of
+1,Westville,KS,US,38.0,-100.0,5000,PPL,
+2,McCalla,AL,US,33.3,-87.0,0,PPL,
+3,St. Louis,MO,US,38.627,-90.198,279695,PPLA2,
+4,Toronto,ON,CA,43.65,-79.38,2700000,PPLA,
+,New York,NY,US,40.714,-74.006,8804190,PPL,New York City
+5,,TX,US,1,1,0,PPL,
+6,Bad Lat,TX,US,abc,1,0,PPL,

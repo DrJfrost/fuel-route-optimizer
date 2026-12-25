@@ -1,0 +1,80 @@
+[project]
+name = "fuel-route-optimizer"
+version = "1.0.0"
+description = "Django API that plans the cheapest fuel stops along a US driving route."
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "dj-database-url>=3.2.0",
+    "django>=6.1.4",
+    "djangorestframework>=3.18.3",
+    "drf-spectacular>=0.30.0",
+    "gunicorn>=27.0.1",
+    "httpx>=0.29.0",
+    "numpy>=2.5.5",
+    "psycopg[binary]>=3.3.11",
+    "redis>=8.2.1",
+    "scipy>=1.18.1",
+    "whitenoise>=6.12.0",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "coverage>=7.18.0",
+    "hypothesis>=6.179.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "pytest-django>=4.14.0",
+    "ruff>=0.17.8",
+]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings.test"
+testpaths = ["tests"]
+addopts = [
+    "--strict-markers",
+    "--strict-config",
+    "--cov",
+    "--cov-config=.coveragerc",
+    "--cov-report=term-missing:skip-covered",
+    "--no-migrations",
+]
+markers = [
+    "live: hits the real OSRM/Nominatim APIs (opt in with RUN_LIVE_TESTS=1)",
+]
+filterwarnings = [
+    "error::DeprecationWarning:apps.*",
+    "error::DeprecationWarning:core.*",
+    "ignore:No directory at:UserWarning",  # whitenoise: STATIC_ROOT only exists after collectstatic
+]
+
+[tool.ruff]
+line-length = 120
+# py313 keeps `except (A, B):` parenthesised: PEP 758 style is valid on 3.14+ but reads like Python 2.
+target-version = "py313"
+extend-exclude = [".cache", "staticfiles"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "RUF", "DJ", "PL", "PT", "C4", "TRY", "RET", "PERF"]
+ignore = [
+    "PLR0913",  # planners/optimizers legitimately take many keyword arguments
+    "PLR2004",  # magic numbers are fine in geo/maths code
+    "PLR0917",  # internal helpers with several positional parameters read fine
+    "TRY003",   # descriptive exception messages are the point
+    "RUF012",   # DRF class attributes
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "PLR0915", "PLC0415", "S311"]
+"scripts/**" = ["T201"]
+"docker/gunicorn.conf.py" = ["PLC0415"]  # Django is only importable after gunicorn preloads the app
+"config/settings/*.py" = ["F405"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["apps", "config", "core"]
+
+[tool.ruff.format]
+docstring-code-format = true
