@@ -113,6 +113,13 @@ class RouteMapView(View):
 
     @csp_override(_MAP_CSP)
     def get(self, request: HttpRequest) -> HttpResponse:
+        response = self._render(request)
+        # The site default is "same-origin" (no Referer to other sites), but OpenStreetMap blocks
+        # tile requests without one, so this page shares its origin (not path or query).
+        response["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
+
+    def _render(self, request: HttpRequest) -> HttpResponse:
         form = {key: request.GET.get(key, "") for key in ("start", "finish")}
         # Keep advanced options when the form is resubmitted.
         context_options = {

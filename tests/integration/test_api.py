@@ -256,3 +256,9 @@ def test_openapi_documents_money_as_numbers(client):
     schema = client.get("/api/schema/", HTTP_ACCEPT="application/json").json()
     cost = schema["components"]["schemas"]["Summary"]["properties"]["total_fuel_cost"]
     assert cost["type"] == "number"
+
+
+def test_map_page_sends_origin_referrer_for_osm_tiles(client, db):
+    response = client.get(MAP)
+    assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+    assert 'referrerPolicy: "strict-origin-when-cross-origin"' in response.content.decode()
